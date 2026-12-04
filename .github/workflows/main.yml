@@ -17,8 +17,9 @@ jobs:
 
       - name: Install ESP32 Core & Libraries
         run: |
-          arduino-cli core update-index --additional-urls https://github.io
-          arduino-cli core install esp32:esp32 --additional-urls https://github.io
+          URL="https://""espressif.github.io""/arduino-esp32/package_esp32_index.json"
+          arduino-cli core update-index --additional-urls "$URL"
+          arduino-cli core install esp32:esp32 --additional-urls "$URL"
           arduino-cli lib install "ArduinoJson"
 
       - name: Compile for ESP32-C5

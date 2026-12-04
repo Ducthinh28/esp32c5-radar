@@ -4,13 +4,8 @@
 #include "esp_wifi.h"
 #include <NimBLEDevice.h>
 
-extern "C" {
-  #include "opendroneid.h"
-}
-
 WebServer server(80);
 NimBLEScan* pBLEScan;
-ODID_UAS_Data uasData;
 
 const uint8_t scanChannels[] = {1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161, 165};
 const int numChannels = sizeof(scanChannels) / sizeof(scanChannels[0]);
@@ -31,6 +26,7 @@ DroneTarget drones[MAX_DRONES];
 
 void updateDrone(String id, double lat, double lon, float alt, int rssi, String proto) {
   if (lat == 0.0 && lon == 0.0) return;
+  if (id == "") id = "UAV-" + String((uint32_t)(abs(lat * 10000)), HEX);
   int slot = -1;
   for (int i = 0; i < MAX_DRONES; i++) {
     if (drones[i].id == id) {
@@ -43,6 +39,44 @@ void updateDrone(String id, double lat, double lon, float alt, int rssi, String 
   }
   if (slot != -1) {
     drones[slot] = {id, lat, lon, alt, rssi, proto, millis()};
+  }
+}
+
+// Bộ giải mã trực tiếp chuẩn ASTM F3411 (25 byte mỗi bản tin)
+void parseASTMMessage(const uint8_t* data, int len, int rssi, String proto) {
+  static String lastId = "";
+  double lat = 0.0, lon = 0.0;
+  float alt = 0.0;
+  bool hasLoc = false;
+
+  // Duyệt qua từng khối bản tin 25 byte (hỗ trợ cả Single Message và Message Pack)
+  for (int offset = 0; offset + 25 <= len; offset += 25) {
+    const uint8_t* msg = data + offset;
+    uint8_t msgType = (msg[0] >> 4) & 0x0F;
+
+    if (msgType == 0x0) { // Basic ID Message (Lấy số sê-ri / ID Drone)
+      char idBuf[21] = {0};
+      memcpy(idBuf, msg + 2, 20);
+      String parsedId = String(idBuf);
+      parsedId.trim();
+      if (parsedId.length() > 0) lastId = parsedId;
+    } 
+    else if (msgType == 0x1) { // Location / Vector Message (Lấy GPS & Độ cao)
+      int32_t rawLat = (int32_t)(msg[5] | (msg[6] << 8) | (msg[7] << 16) | (msg[8] << 24));
+      int32_t rawLon = (int32_t)(msg[9] | (msg[10] << 8) | (msg[11] << 16) | (msg[12] << 24));
+      uint16_t rawAlt = (uint16_t)(msg[17] | (msg[18] << 8)); // Height AGL
+
+      lat = rawLat / 10000000.0;
+      lon = rawLon / 10000000.0;
+      alt = (rawAlt * 0.5f) - 1000.0f;
+      if (lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) {
+        hasLoc = true;
+      }
+    }
+  }
+
+  if (hasLoc) {
+    updateDrone(lastId, lat, lon, alt, rssi, proto);
   }
 }
 
@@ -59,18 +93,18 @@ void wifiSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type) {
       uint8_t tagLen = payload[pos + 1];
       if (pos + 2 + tagLen > len) break;
 
-      if (tagId == 0xDD && tagLen >= 6 &&
+      if (tagId == 0xDD && tagLen >= 30 &&
           payload[pos + 2] == 0xFA && payload[pos + 3] == 0x0B && 
           payload[pos + 4] == 0xBC && payload[pos + 5] == 0x0D) {
         
-        memset(&uasData, 0, sizeof(ODID_UAS_Data));
-        if (odid_message_process_pack(&uasData, (uint8_t*)(&payload[pos + 7]), tagLen - 5) == 0) {
-          if (uasData.LocationValid) {
-            String droneId = uasData.BasicIDValid[0] ? String(uasData.BasicID[0].UASID) : "WIFI-UAV";
-            updateDrone(droneId, uasData.Location.Latitude, uasData.Location.Longitude, 
-                        uasData.Location.Height, pkt->rx_ctrl.rssi, "Wi-Fi");
-          }
+        // Nếu là Message Pack (0xF) thì bỏ qua 3 byte header pack, nếu là bản tin đơn thì bỏ qua 1 byte counter
+        const uint8_t* odidStart = &payload[pos + 7];
+        int odidLen = tagLen - 5;
+        if (((odidStart[0] >> 4) & 0x0F) == 0xF && odidLen > 3) {
+          odidStart += 3;
+          odidLen -= 3;
         }
+        parseASTMMessage(odidStart, odidLen, pkt->rx_ctrl.rssi, "Wi-Fi");
         break;
       }
       pos += 2 + tagLen;
@@ -84,13 +118,7 @@ class MyScanCallbacks: public NimBLEScanCallbacks {
     if (advertisedDevice->haveServiceData() && advertisedDevice->getServiceDataUUID() == odidUUID) {
       std::string rawStr = advertisedDevice->getServiceData(odidUUID);
       if (rawStr.length() >= 26) {
-        memset(&uasData, 0, sizeof(ODID_UAS_Data));
-        odid_message_process_pack(&uasData, (uint8_t*)(rawStr.data() + 1), rawStr.length() - 1);
-        if (uasData.LocationValid) {
-          String droneId = uasData.BasicIDValid[0] ? String(uasData.BasicID[0].UASID) : String(advertisedDevice->getAddress().toString().c_str());
-          updateDrone(droneId, uasData.Location.Latitude, uasData.Location.Longitude, 
-                      uasData.Location.Height, advertisedDevice->getRSSI(), "BLE");
-        }
+        parseASTMMessage((const uint8_t*)(rawStr.data() + 1), rawStr.length() - 1, advertisedDevice->getRSSI(), "BLE");
       }
     }
   }

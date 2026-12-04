@@ -2,24 +2,20 @@
 #include <WebServer.h>
 #include <ArduinoJson.h>
 #include "esp_wifi.h"
-#include <BLEDevice.h>
-#include <BLEScan.h>
-#include <BLEAdvertisedDevice.h>
+#include <NimBLEDevice.h>
 
 extern "C" {
   #include "opendroneid.h"
 }
 
 WebServer server(80);
-BLEScan* pBLEScan;
+NimBLEScan* pBLEScan;
 ODID_UAS_Data uasData;
 
-// Danh sách kênh quét (2.4GHz và 5.8GHz)
 const uint8_t scanChannels[] = {1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161, 165};
 const int numChannels = sizeof(scanChannels) / sizeof(scanChannels[0]);
 int currentChannelIndex = 0;
 
-// Cấu trúc lưu danh sách Drone phát hiện được
 struct DroneTarget {
   String id;
   double lat;
@@ -50,7 +46,6 @@ void updateDrone(String id, double lat, double lon, float alt, int rssi, String 
   }
 }
 
-// 1. Callback bắt gói tin Wi-Fi (2.4GHz & 5.8GHz)
 void wifiSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type) {
   if (type != WIFI_PKT_MGMT) return;
   const wifi_promiscuous_pkt_t* pkt = (wifi_promiscuous_pkt_t*)buf;
@@ -83,28 +78,24 @@ void wifiSnifferCallback(void* buf, wifi_promiscuous_pkt_type_t type) {
   }
 }
 
-// 2. Callback bắt gói tin Bluetooth BLE
-class MyAdvertisedDeviceCallbacks: public BLEAdvertisedDeviceCallbacks {
-  void onResult(BLEAdvertisedDevice advertisedDevice) {
-    if (advertisedDevice.haveServiceData()) {
-      BLEUUID odidUUID((uint16_t)0xFFFA);
-      if (advertisedDevice.isAdvertisingService(odidUUID)) {
-        String rawStr = advertisedDevice.getServiceData(odidUUID);
-        if (rawStr.length() >= 26) {
-          memset(&uasData, 0, sizeof(ODID_UAS_Data));
-          decodeOpenDroneIDMessage(&uasData, (uint8_t*)(rawStr.c_str() + 1));
-          if (uasData.LocationValid) {
-            String droneId = uasData.BasicIDValid[0] ? String(uasData.BasicID[0].UASID) : advertisedDevice.getAddress().toString().c_str();
-            updateDrone(droneId, uasData.Location.Latitude, uasData.Location.Longitude, 
-                        uasData.Location.Height, advertisedDevice.getRSSI(), "BLE");
-          }
+class MyScanCallbacks: public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
+    NimBLEUUID odidUUID((uint16_t)0xFFFA);
+    if (advertisedDevice->haveServiceData() && advertisedDevice->getServiceDataUUID() == odidUUID) {
+      std::string rawStr = advertisedDevice->getServiceData(odidUUID);
+      if (rawStr.length() >= 26) {
+        memset(&uasData, 0, sizeof(ODID_UAS_Data));
+        decodeOpenDroneIDMessage(&uasData, (uint8_t*)(rawStr.data() + 1));
+        if (uasData.LocationValid) {
+          String droneId = uasData.BasicIDValid[0] ? String(uasData.BasicID[0].UASID) : String(advertisedDevice->getAddress().toString().c_str());
+          updateDrone(droneId, uasData.Location.Latitude, uasData.Location.Longitude, 
+                      uasData.Location.Height, advertisedDevice->getRSSI(), "BLE");
         }
       }
     }
   }
 };
 
-// 3. Giao diện Web Bản đồ kết hợp Radar
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html lang="vi">
@@ -142,7 +133,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 
   if (typeof L !== 'undefined') {
     map = L.map('map', { zoomControl: false }).setView([myLat, myLon], 15);
-    L.tileLayer('https://{s}://{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
+    L.tileLayer('https://{s}about:sanitized{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
     userMarker = L.circleMarker([myLat, myLon], { color: '#00ff66', radius: 6 }).addTo(map);
   }
 
@@ -198,7 +189,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 )rawliteral";
 
 void handleApiTargets() {
-  StaticJsonDocument<2048> doc;
+  JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
   for (int i = 0; i < MAX_DRONES; i++) {
     if (drones[i].id != "" && (millis() - drones[i].lastSeen <= 20000)) {
@@ -219,9 +210,8 @@ void handleApiTargets() {
 void setup() {
   Serial.begin(115200);
 
-  // Chạy song song AP (phát Wi-Fi cho điện thoại ở kênh 6) và STA (quét gói tin)
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP("Drone-Radar-C5", "12345678", 6); // Khóa cố định AP ở kênh 6
+  WiFi.softAP("Drone-Radar-C5", "12345678", 6);
 
   esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
   esp_wifi_set_promiscuous(true);
@@ -231,9 +221,9 @@ void setup() {
   server.on("/api/targets", handleApiTargets);
   server.begin();
 
-  BLEDevice::init("");
-  pBLEScan = BLEDevice::getScan();
-  pBLEScan->setAdvertisedDeviceCallbacks(new MyAdvertisedDeviceCallbacks());
+  NimBLEDevice::init("");
+  pBLEScan = NimBLEDevice::getScan();
+  pBLEScan->setScanCallbacks(new MyScanCallbacks());
   pBLEScan->setActiveScan(false);
   pBLEScan->setInterval(100);
   pBLEScan->setWindow(99);
@@ -241,9 +231,6 @@ void setup() {
 
 void loop() {
   unsigned long now = millis();
-  // Chia chu kỳ 1000ms làm 2 pha để không làm rớt Wi-Fi điện thoại:
-  // Pha 1 (0 - 500ms): Nhảy kênh quét Wi-Fi 2.4G và 5.8G
-  // Pha 2 (500 - 1000ms): Quay về kênh 6 phục vụ Web Server & quét BLE
   if (now % 1000 < 500) {
     static unsigned long lastHop = 0;
     if (now - lastHop >= 80) {
@@ -258,8 +245,7 @@ void loop() {
     static unsigned long lastBle = 0;
     if (now - lastBle > 2000) {
       lastBle = now;
-      pBLEScan->start(1, false);
-      pBLEScan->clearResults();
+      pBLEScan->start(1000, false);
     }
   }
 }

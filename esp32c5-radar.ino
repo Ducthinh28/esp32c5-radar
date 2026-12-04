@@ -85,7 +85,7 @@ class MyScanCallbacks: public NimBLEScanCallbacks {
       std::string rawStr = advertisedDevice->getServiceData(odidUUID);
       if (rawStr.length() >= 26) {
         memset(&uasData, 0, sizeof(ODID_UAS_Data));
-        decodeOpenDroneIDMessage(&uasData, (uint8_t*)(rawStr.data() + 1));
+        odid_message_process_pack(&uasData, (uint8_t*)(rawStr.data() + 1), rawStr.length() - 1);
         if (uasData.LocationValid) {
           String droneId = uasData.BasicIDValid[0] ? String(uasData.BasicID[0].UASID) : String(advertisedDevice->getAddress().toString().c_str());
           updateDrone(droneId, uasData.Location.Latitude, uasData.Location.Longitude, 
@@ -96,97 +96,38 @@ class MyScanCallbacks: public NimBLEScanCallbacks {
   }
 };
 
-const char index_html[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ESP32-C5 Single-Chip Radar</title>
-  <link rel="stylesheet" href="https://unpkg.com" />
-  <script src="https://unpkg.com"></script>
-  <style>
-    body { margin: 0; background: #0b110e; color: #00ff66; font-family: monospace; display: flex; flex-direction: column; height: 100vh; }
-    #header { padding: 10px; background: #071911; border-bottom: 1px solid #00ff66; display: flex; justify-content: space-between; font-size: 13px; }
-    #map-container { position: relative; flex: 1; background: radial-gradient(circle, #0d2b1d 0%, #050f0a 100%); overflow: hidden; }
-    #map { width: 100%; height: 100%; z-index: 1; opacity: 0.85; }
-    #radar-overlay { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); width: 300px; height: 300px; border: 2px solid rgba(0, 255, 102, 0.5); border-radius: 50%; pointer-events: none; z-index: 500; }
-    #radar-overlay::before { content: ''; position: absolute; top: 25%; left: 25%; width: 50%; height: 50%; border: 1px dashed rgba(0, 255, 102, 0.4); border-radius: 50%; }
-    #panel { height: 150px; overflow-y: auto; background: #071911; border-top: 1px solid #00ff66; padding: 8px; font-size: 12px; }
-    .drone-card { background: #0f291e; border-left: 3px solid #ff3333; padding: 6px 8px; margin-bottom: 6px; }
-  </style>
-</head>
-<body>
-  <div id="header">
-    <b>RADAR ESP32-C5</b>
-    <span id="gps-stat">Đang định vị...</span>
-  </div>
-  <div id="map-container">
-    <div id="map"></div>
-    <div id="radar-overlay"></div>
-  </div>
-  <div id="panel">Đang quét 2.4GHz & 5.8GHz...</div>
-
-<script>
-  let myLat = 21.5942, myLon = 105.8482;
-  let map = null, userMarker = null, droneMarkers = {};
-
-  if (typeof L !== 'undefined') {
-    map = L.map('map', { zoomControl: false }).setView([myLat, myLon], 15);
-    L.tileLayer('https://{s}about:sanitized{z}/{x}/{y}{r}.png', { maxZoom: 19 }).addTo(map);
-    userMarker = L.circleMarker([myLat, myLon], { color: '#00ff66', radius: 6 }).addTo(map);
-  }
-
-  if (navigator.geolocation) {
-    navigator.geolocation.watchPosition(pos => {
-      myLat = pos.coords.latitude;
-      myLon = pos.coords.longitude;
-      document.getElementById('gps-stat').innerText = `${myLat.toFixed(4)}, ${myLon.toFixed(4)}`;
-      if (map && userMarker) { userMarker.setLatLng([myLat, myLon]); map.panTo([myLat, myLon]); }
-    });
-  }
-
-  function getDistance(lat1, lon1, lat2, lon2) {
-    const R = 6371e3;
-    const p1 = lat1 * Math.PI/180, p2 = lat2 * Math.PI/180;
-    const dp = (lat2-lat1) * Math.PI/180, dl = (lon2-lon1) * Math.PI/180;
-    const a = Math.sin(dp/2)**2 + Math.cos(p1)*Math.cos(p2)*Math.sin(dl/2)**2;
-    return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a)));
-  }
-
-  setInterval(() => {
-    fetch('/api/targets').then(r => r.json()).then(list => {
-      let html = list.length === 0 ? '<div style="color:#5c8a72">Không có mục tiêu trong vùng quét.</div>' : '';
-      let activeIds = [];
-
-      list.forEach(d => {
-        activeIds.push(d.id);
-        let dist = getDistance(myLat, myLon, d.lat, d.lon);
-        html += `<div class="drone-card"><b>[${d.id}]</b> (${d.proto}) | Cách: <b>${dist}m</b> | Cao: <b>${d.alt}m</b> | ${d.rssi}dBm</div>`;
-
-        if (map) {
-          if (droneMarkers[d.id]) {
-            droneMarkers[d.id].setLatLng([d.lat, d.lon]);
-          } else {
-            droneMarkers[d.id] = L.circleMarker([d.lat, d.lon], {
-              color: '#ff3333', fillColor: '#ff0000', fillOpacity: 0.8, radius: 8
-            }).addTo(map).bindTooltip(d.id, { permanent: true, direction: 'right' });
-          }
-        }
-      });
-
-      if (map) {
-        for (let id in droneMarkers) {
-          if (!activeIds.includes(id)) { map.removeLayer(droneMarkers[id]); delete droneMarkers[id]; }
-        }
-      }
-      document.getElementById('panel').innerHTML = html;
-    }).catch(() => {});
-  }, 1200);
-</script>
-</body>
-</html>
-)rawliteral";
+void handleRoot() {
+  String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'>";
+  html += "<meta name='viewport' content='width=device-width,initial-scale=1'>";
+  html += "<title>ESP32-C5 Radar</title>";
+  html += "<link rel='stylesheet' href='https://unpkg.com>";
+  html += "<script src='https://unpkg.com'></script>";
+  html += "<style>body{margin:0;background:#0b110e;color:#0f6;font-family:monospace;display:flex;flex-direction:column;height:100vh}";
+  html += "#hd{padding:10px;background:#071911;border-bottom:1px solid #0f6;display:flex;justify-content:space-between}";
+  html += "#mc{position:relative;flex:1;background:#050f0a;overflow:hidden}#map{width:100%;height:100%;z-index:1}";
+  html += "#ro{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:280px;height:280px;border:2px solid rgba(0,255,102,0.5);border-radius:50%;pointer-events:none;z-index:500}";
+  html += "#pn{height:150px;overflow-y:auto;background:#071911;border-top:1px solid #0f6;padding:8px;font-size:12px}";
+  html += ".cd{background:#0f291e;border-left:3px solid #f33;padding:6px;margin-bottom:6px}</style></head><body>";
+  html += "<div id='hd'><b>RADAR ESP32-C5</b><span id='gs'>Dinh vi...</span></div>";
+  html += "<div id='mc'><div id='map'></div><div id='ro'></div></div>";
+  html += "<div id='pn'>Dang quet 2.4G & 5.8G...</div><script>";
+  html += "let mLat=21.5942,mLon=105.8482,map=null,uM=null,dM={};";
+  html += "if(typeof L!=='undefined'){map=L.map('map',{zoomControl:false}).setView([mLat,mLon],15);";
+  html += "L.tileLayer('https://{s}about:sanitized{z}/{x}/{y}{r}.png',{maxZoom:19}).addTo(map);";
+  html += "uM=L.circleMarker([mLat,mLon],{color:'#0f6',radius:6}).addTo(map);}";
+  html += "if(navigator.geolocation){navigator.geolocation.watchPosition(p=>{mLat=p.coords.latitude;mLon=p.coords.longitude;";
+  html += "document.getElementById('gs').innerText=mLat.toFixed(4)+','+mLon.toFixed(4);";
+  html += "if(map&&uM){uM.setLatLng([mLat,mLon]);map.panTo([mLat,mLon]);}});}";
+  html += "function dist(a,b,c,d){const R=6371e3,p1=a*Math.PI/180,p2=c*Math.PI/180,dp=(c-a)*Math.PI/180,dl=(d-b)*Math.PI/180;";
+  html += "const x=Math.sin(dp/2)**2+Math.cos(p1)*Math.cos(p2)*Math.sin(dl/2)**2;return Math.round(R*2*Math.atan2(Math.sqrt(x),Math.sqrt(1-x)));}";
+  html += "setInterval(()=>{fetch('/api/targets').then(r=>r.json()).then(l=>{let h=l.length==0?'Khong co muc tieu':'',ids=[];";
+  html += "l.forEach(d=>{ids.push(d.id);let dt=dist(mLat,mLon,d.lat,d.lon);";
+  html += "h+='<div class=\"cd\"><b>['+d.id+']</b> ('+d.proto+') | Cach: <b>'+dt+'m</b> | Cao: <b>'+d.alt+'m</b> | '+d.rssi+'dBm</div>';";
+  html += "if(map){if(dM[d.id])dM[d.id].setLatLng([d.lat,d.lon]);else dM[d.id]=L.circleMarker([d.lat,d.lon],{color:'#f33',fillColor:'#f00',fillOpacity:0.8,radius:8}).addTo(map);}});";
+  html += "if(map)for(let k in dM)if(!ids.includes(k)){map.removeLayer(dM[k]);delete dM[k];}";
+  html += "document.getElementById('pn').innerHTML=h;}).catch(()=>{});},1200);</script></body></html>";
+  server.send(200, "text/html", html);
+}
 
 void handleApiTargets() {
   JsonDocument doc;
@@ -209,7 +150,6 @@ void handleApiTargets() {
 
 void setup() {
   Serial.begin(115200);
-
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("Drone-Radar-C5", "12345678", 6);
 
@@ -217,7 +157,7 @@ void setup() {
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_promiscuous_rx_cb(&wifiSnifferCallback);
 
-  server.on("/", []() { server.send(200, "text/html", index_html); });
+  server.on("/", handleRoot);
   server.on("/api/targets", handleApiTargets);
   server.begin();
 

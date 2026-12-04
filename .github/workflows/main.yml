@@ -21,6 +21,7 @@ jobs:
           arduino-cli core update-index --additional-urls "$URL"
           arduino-cli core install esp32:esp32 --additional-urls "$URL"
           arduino-cli lib install "ArduinoJson"
+          arduino-cli lib install "NimBLE-Arduino"
 
       - name: Compile for ESP32-C5
         run: |
